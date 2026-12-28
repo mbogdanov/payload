@@ -21,6 +21,14 @@ const refID = (value: unknown): unknown => {
   return value
 }
 
+const requiredID = (value: unknown, kind: string): number | string => {
+  const id = refID(value)
+  if (typeof id === 'number' || typeof id === 'string') {
+    return id
+  }
+  throw new APIError(`Cart item is missing a valid ${kind} reference.`, 400)
+}
+
 const itemKey = (item: CartItem): string =>
   `${String(refID(item.product))}:${String(refID(item.variant))}`
 
@@ -45,7 +53,9 @@ export const beforeChangeCart: (args: Props) => CollectionBeforeChangeHook =
       const priceField = `priceIn${data.currency}`
       const isMissingPrice = (value: unknown): boolean =>
         typeof value !== 'number' || Number.isNaN(value)
-      const previousDoc = originalDoc as { currency?: string; items?: CartItem[] } | undefined
+      const previousDoc = originalDoc as
+        | { currency?: string; items?: CartItem[]; subtotal?: number }
+        | undefined
       const sameCurrency = previousDoc?.currency === data.currency
       const previousItems =
         sameCurrency && Array.isArray(previousDoc?.items) ? previousDoc.items : []
@@ -57,9 +67,14 @@ export const beforeChangeCart: (args: Props) => CollectionBeforeChangeHook =
             itemKey(item) === itemKey(data.items[index]) &&
             item.quantity === data.items[index].quantity,
         )
+      const purchasedAt = (data as { purchasedAt?: unknown }).purchasedAt
 
-      // Metadata-only updates, such as order finalization, keep the saved prices.
-      if (sameItems) {
+      // Order finalization keeps the saved prices when the catalog changed while
+      // payment was in progress. It is the only update that skips repricing.
+      if (sameItems && purchasedAt) {
+        if (typeof previousDoc?.subtotal === 'number') {
+          data.subtotal = previousDoc.subtotal
+        }
         return
       }
 
@@ -68,6 +83,11 @@ export const beforeChangeCart: (args: Props) => CollectionBeforeChangeHook =
         const key = itemKey(item)
         previousQuantities.set(key, (previousQuantities.get(key) ?? 0) + (item.quantity ?? 0))
       }
+      const currentQuantities = new Map<string, number>()
+      for (const item of data.items) {
+        const key = itemKey(item as CartItem)
+        currentQuantities.set(key, (currentQuantities.get(key) ?? 0) + (item.quantity ?? 0))
+      }
       const validateAll = operation === 'create' || !sameCurrency
 
       let subtotal = 0
@@ -75,10 +95,12 @@ export const beforeChangeCart: (args: Props) => CollectionBeforeChangeHook =
       for (const item of data.items) {
         const key = itemKey(item as CartItem)
         const previousQuantity = validateAll ? 0 : (previousQuantities.get(key) ?? 0)
-        const needsPrice = validateAll || (item.quantity ?? 0) > previousQuantity
+        const currentQuantity = validateAll ? 0 : (currentQuantities.get(key) ?? 0)
+        const needsPrice =
+          validateAll || (currentQuantity > previousQuantity && currentQuantity > 0)
 
         if (item.variant) {
-          const id = refID(item.variant)
+          const id = requiredID(item.variant, 'variant')
 
           const variant = await req.payload.findByID({
             id,
@@ -100,7 +122,7 @@ export const beforeChangeCart: (args: Props) => CollectionBeforeChangeHook =
 
           subtotal += (isMissingPrice(price) ? 0 : price) * item.quantity
         } else {
-          const id = refID(item.product)
+          const id = requiredID(item.product, 'product')
 
           const product = await req.payload.findByID({
             id,
